@@ -6,7 +6,7 @@ on:
   workflow_dispatch: {}
 
 permissions:
-  contents: read
+  contents: write
   pages: write
   id-token: write
 
@@ -33,7 +33,13 @@ jobs:
         env:
           THE_ODDS_API_KEY: ${{ secrets.THE_ODDS_API_KEY }}
         run: python robot.py
-
+      - name: Save predictions log
+        run: |
+          git config user.name "cleansheet-bot"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add predictions.json
+          git commit -m "update predictions log" || echo "nothing to commit"
+          git push || echo "push skipped"
       - name: Prepare the site folder
         run: |
           mkdir -p dist
