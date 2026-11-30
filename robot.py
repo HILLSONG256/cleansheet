@@ -174,6 +174,67 @@ def fdate(iso):
     try: return datetime.datetime.strptime(iso[:10], "%Y-%m-%d").strftime("%d %b")
     except Exception: return iso[:10]
 
+# ---- real-results loop (free, via football-data.co.uk) ----
+FD_SEASON = "2627"   # football-data.co.uk code for the 2026-27 season
+FD_DIVS = {'E0','E1','E2','SP1','SP2','I1','I2','D1','D2','F1','F2','P1','N1','B1','SC0','SC1','T1','G1'}
+
+def load_opt(f, default):
+    try: return json.load(open(os.path.join(HERE, f)))
+    except Exception: return default
+
+def download_results(divs):
+    import csv, io
+    res = {}
+    for d in divs:
+        url = f"https://www.football-data.co.uk/mmz4281/{FD_SEASON}/{d}.csv"
+        try:
+            with urllib.request.urlopen(url, timeout=30) as r:
+                text = r.read().decode('utf-8', 'ignore')
+        except Exception as e:
+            print(f"  [results {d}] skip: {e}"); continue
+        for row in csv.DictReader(io.StringIO(text)):
+            h, a, ftr = row.get('HomeTeam'), row.get('AwayTeam'), row.get('FTR')
+            if h and a and ftr in ('H', 'D', 'A'):
+                res[(h, a)] = {'ftr': ftr, 'hg': row.get('FTHG'), 'ag': row.get('FTAG')}
+    print(f"  [results] loaded {len(res)} finished matches")
+    return res
+
+def log_and_grade(out, data):
+    log = load_opt('predictions.json', [])
+    seen = {p['key'] for p in log}
+    for lg in out:
+        for f in lg['fixtures']:
+            if f.get('nomodel'): continue
+            key = f"{f.get('iso','')}|{f['home']}|{f['away']}"
+            if key in seen: continue
+            pick = ['H', 'D', 'A'][f['model'].index(max(f['model']))]
+            log.append({'key': key, 'iso': f.get('iso',''), 'date': f['date'], 'league': lg['code'],
+                        'home': f['home'], 'away': f['away'], 'model': f['model'],
+                        'market': f.get('market'), 'ou_model': f.get('ou_model'),
+                        'ou_market': f.get('ou_market'), 'pick': pick, 'status': 'pending',
+                        'result': None, 'score': None, 'ou_result': None})
+            seen.add(key)
+    pend = {p['league'] for p in log if p['status'] == 'pending' and p['league'] in FD_DIVS}
+    results = download_results(pend) if pend else {}
+    newly = 0
+    for p in log:
+        if p['status'] != 'pending' or p['league'] not in FD_DIVS: continue
+        r = results.get((p['home'], p['away']))
+        if not r: continue
+        p['result'] = r['ftr']; p['score'] = f"{r['hg']}-{r['ag']}"
+        p['status'] = 'correct' if p['pick'] == r['ftr'] else 'wrong'
+        try:
+            tot = int(float(r['hg'])) + int(float(r['ag']))
+            p['ou_result'] = 'O' if tot > 2.5 else 'U'
+        except Exception: pass
+        newly += 1
+    json.dump(log, open(os.path.join(HERE, 'predictions.json'), 'w'))
+    graded = sorted([p for p in log if p['status'] in ('correct', 'wrong')],
+                    key=lambda p: p['iso'], reverse=True)
+    data['results'] = graded[:40]
+    data['results_tally'] = {'n': len(graded), 'correct': sum(1 for p in graded if p['status'] == 'correct')}
+    print(f"[results] {len(log)} logged, {len(graded)} graded ({newly} newly scored this run)")
+
 def main():
     models = {'eu': load('model_eu.json'), 'basic': load('model_basic.json'), 'ou': load('model_ou.json')}
     state = load('team_state.json')
@@ -190,7 +251,8 @@ def main():
             if not c: continue
             hn, an, mkt, ou_mkt = c
             H, A = mt.find(hn), mt.find(an)
-            row = {'date': fdate(ev.get('commence_time','')), 'home': (H or hn), 'away': (A or an), 'market': mkt}
+            row = {'date': fdate(ev.get('commence_time','')), 'iso': ev.get('commence_time','')[:10],
+                   'home': (H or hn), 'away': (A or an), 'market': mkt}
             mk = kind
             vals = feats_for(kind, state[H], state[A]) if (H and A) else None
             if vals is None and H and A and kind == 'eu':   # smaller-league team lacks shots/elo
@@ -217,6 +279,7 @@ def main():
     data = load('base_data.json')
     data['upcoming_leagues'] = out
     data['generated'] = datetime.date.today().strftime("%d %b %Y")
+    log_and_grade(out, data)
     html = open(os.path.join(HERE, 'index.html')).read()
     newdata = "const DATA = " + json.dumps(data) + ";\nconst RES"
     html = re.sub(r"const DATA = .*?;\nconst RES", lambda _m: newdata, html, count=1, flags=re.S)
