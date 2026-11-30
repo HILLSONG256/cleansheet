@@ -17,27 +17,26 @@ EU = ['E0','E1','E2','SP1','SP2','I1','I2','D1','D2','F1','F2','P1','B1','N1','S
 # every European division we actually hold data for — used to match cup (UCL/UEL/UECL) teams
 EUROPE = ['E0','E1','E2','E3','EC','SP1','SP2','I1','I2','F1','F2','T1','P1','N1','B1','D1','D2',
           'SC0','SC1','SC2','SC3','G1','ROM','POL','SWE','RUS','NOR','SUI','DEN','AUT','IRL','FIN']
+# GREEN-WEIGHTED LINEUP: 11 fully auto-gradable European leagues (~22 credits/run).
+# Every division here is in football-data.co.uk, so every pick resolves to a
+# green/red — nothing sits "pending" forever. Deliberately EXCLUDED because they
+# CANNOT be graded (football-data doesn't carry them) and would clog the board:
+#   CL / Europa / Conference, and all non-European leagues (also no shots data).
+# Last field = board mode:
+#   "full" -> predictable leagues: show + grade Home/Draw/Away AND Over/Under
+#   "ou"   -> draw-heavy leagues (reds on 1X2): show + grade Over/Under 2.5 ONLY
 LEAGUES = [
-  ("soccer_epl","E0","Premier League","eu","uk",['E0','E1']),
-  ("soccer_spain_la_liga","SP1","La Liga","eu","uk",['SP1','SP2']),
-  ("soccer_italy_serie_a","I1","Serie A","eu","uk",['I1','I2']),
-  ("soccer_germany_bundesliga","D1","Bundesliga","eu","uk",['D1','D2']),
-  ("soccer_france_ligue_one","F1","Ligue 1","eu","uk",['F1','F2']),
-  ("soccer_england_efl_champ","E1","Championship","eu","uk",['E1','E0','E2']),
-  ("soccer_portugal_primeira_liga","P1","Primeira Liga","eu","uk",['P1']),
-  ("soccer_netherlands_eredivisie","N1","Eredivisie","eu","uk",['N1']),
-  ("soccer_belgium_first_div","B1","Belgian Pro League","eu","uk",['B1']),
-  ("soccer_spl","SC0","Scottish Premiership","eu","uk",['SC0','SC1']),
-  ("soccer_turkey_super_league","T1","Super Lig","eu","uk",['T1']),
-  ("soccer_greece_super_league","G1","Super League Greece","eu","uk",['G1']),
-  ("soccer_uefa_champs_league","CL","Champions League","eu","uk",EUROPE),
-  ("soccer_uefa_europa_league","EL","Europa League","eu","uk",EUROPE),
-  ("soccer_uefa_europa_conference_league","ECL","Conference League","eu","uk",EUROPE),
-  ("soccer_usa_mls","USA","MLS","basic","us",['USA']),
-  ("soccer_brazil_campeonato","BRA","Brazil Serie A","basic","us",['BRA']),
-  ("soccer_argentina_primera_division","ARG","Argentina Primera","basic","us",['ARG']),
-  ("soccer_japan_j_league","JAP","J1 League","basic","eu",['JAP']),
-  ("soccer_mexico_ligamx","MEX","Liga MX","basic","us",['MEX']),
+  ("soccer_epl","E0","Premier League","eu","uk",['E0','E1'],"full"),
+  ("soccer_spain_la_liga","SP1","La Liga","eu","uk",['SP1','SP2'],"full"),
+  ("soccer_germany_bundesliga","D1","Bundesliga","eu","uk",['D1','D2'],"full"),
+  ("soccer_france_ligue_one","F1","Ligue 1","eu","uk",['F1','F2'],"full"),
+  ("soccer_portugal_primeira_liga","P1","Primeira Liga","eu","uk",['P1'],"full"),
+  ("soccer_netherlands_eredivisie","N1","Eredivisie","eu","uk",['N1'],"full"),
+  ("soccer_spl","SC0","Scottish Premiership","eu","uk",['SC0','SC1'],"full"),
+  ("soccer_italy_serie_a","I1","Serie A","eu","uk",['I1','I2'],"ou"),
+  ("soccer_belgium_first_div","B1","Belgian Pro League","eu","uk",['B1'],"ou"),
+  ("soccer_greece_super_league","G1","Super League Greece","eu","uk",['G1'],"ou"),
+  ("soccer_turkey_super_league","T1","Super Lig","eu","uk",['T1'],"ou"),
 ]
 
 OVERRIDE = {
@@ -203,15 +202,22 @@ def log_and_grade(out, data):
     log = load_opt('predictions.json', [])
     seen = {p['key'] for p in log}
     for lg in out:
+        mode = lg.get('mode', 'full')
         for f in lg['fixtures']:
-            if f.get('nomodel'): continue
             key = f"{f.get('iso','')}|{f['home']}|{f['away']}"
             if key in seen: continue
-            pick = ['H', 'D', 'A'][f['model'].index(max(f['model']))]
+            ou_prob = f.get('ou_model')
+            ou_pick = ('O' if ou_prob >= 0.5 else 'U') if ou_prob is not None else None
+            if mode == 'ou':
+                if ou_pick is None: continue          # no goals signal -> skip
+                pick = None
+            else:
+                if f.get('nomodel'): continue
+                pick = ['H', 'D', 'A'][f['model'].index(max(f['model']))]
             log.append({'key': key, 'iso': f.get('iso',''), 'date': f['date'], 'league': lg['code'],
-                        'home': f['home'], 'away': f['away'], 'model': f['model'],
-                        'market': f.get('market'), 'ou_model': f.get('ou_model'),
-                        'ou_market': f.get('ou_market'), 'pick': pick, 'status': 'pending',
+                        'mode': mode, 'home': f['home'], 'away': f['away'], 'model': f.get('model'),
+                        'market': f.get('market'), 'ou_model': ou_prob, 'ou_market': f.get('ou_market'),
+                        'pick': pick, 'ou_pick': ou_pick, 'status': 'pending',
                         'result': None, 'score': None, 'ou_result': None})
             seen.add(key)
     pend = {p['league'] for p in log if p['status'] == 'pending' and p['league'] in FD_DIVS}
@@ -221,12 +227,18 @@ def log_and_grade(out, data):
         if p['status'] != 'pending' or p['league'] not in FD_DIVS: continue
         r = results.get((p['home'], p['away']))
         if not r: continue
-        p['result'] = r['ftr']; p['score'] = f"{r['hg']}-{r['ag']}"
-        p['status'] = 'correct' if p['pick'] == r['ftr'] else 'wrong'
+        ou_res = None
         try:
             tot = int(float(r['hg'])) + int(float(r['ag']))
-            p['ou_result'] = 'O' if tot > 2.5 else 'U'
+            ou_res = 'O' if tot > 2.5 else 'U'
         except Exception: pass
+        if p.get('mode') == 'ou':
+            if ou_res is None: continue               # can't grade goals without a total
+            p['result'] = r['ftr']; p['score'] = f"{r['hg']}-{r['ag']}"; p['ou_result'] = ou_res
+            p['status'] = 'correct' if p.get('ou_pick') == ou_res else 'wrong'
+        else:
+            p['result'] = r['ftr']; p['score'] = f"{r['hg']}-{r['ag']}"; p['ou_result'] = ou_res
+            p['status'] = 'correct' if p['pick'] == r['ftr'] else 'wrong'
         newly += 1
     json.dump(log, open(os.path.join(HERE, 'predictions.json'), 'w'))
     graded = sorted([p for p in log if p['status'] in ('correct', 'wrong')],
@@ -239,7 +251,7 @@ def main():
     models = {'eu': load('model_eu.json'), 'basic': load('model_basic.json'), 'ou': load('model_ou.json')}
     state = load('team_state.json')
     out = []
-    for key, code, name, kind, region, divs in LEAGUES:
+    for key, code, name, kind, region, divs, mode in LEAGUES:
         events = fetch(key, region)
         if events is None:
             print("THE_ODDS_API_KEY not set — leaving site unchanged."); return
@@ -252,7 +264,7 @@ def main():
             hn, an, mkt, ou_mkt = c
             H, A = mt.find(hn), mt.find(an)
             row = {'date': fdate(ev.get('commence_time','')), 'iso': ev.get('commence_time','')[:10],
-                   'home': (H or hn), 'away': (A or an), 'market': mkt}
+                   'home': (H or hn), 'away': (A or an), 'market': mkt, 'mode': mode}
             mk = kind
             vals = feats_for(kind, state[H], state[A]) if (H and A) else None
             if vals is None and H and A and kind == 'eu':   # smaller-league team lacks shots/elo
@@ -271,8 +283,9 @@ def main():
             fixtures.append(row)
         if fixtures:
             modeled = sum(1 for f in fixtures if not f.get('nomodel'))
-            print(f"{name}: {len(fixtures)} fixtures, {modeled} modelled")
-            out.append({'code': code, 'name': name, 'fixtures': fixtures})
+            tag = "O/U only" if mode == "ou" else "full"
+            print(f"{name}: {len(fixtures)} fixtures, {modeled} modelled [{tag}]")
+            out.append({'code': code, 'name': name, 'mode': mode, 'fixtures': fixtures})
     if not out:
         print("No fixtures anywhere. Done (no changes)."); return
 
