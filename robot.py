@@ -198,7 +198,39 @@ def download_results(divs):
     print(f"  [results] loaded {len(res)} finished matches")
     return res
 
-def log_and_grade(out, data):
+# ---- fast results via the-odds-api scores endpoint (final scores within hours of FT) ----
+def fetch_scores(key, region):
+    apikey = os.environ.get('THE_ODDS_API_KEY','').strip()
+    if not apikey: return None
+    url = (f"https://api.the-odds-api.com/v4/sports/{key}/scores/"
+           f"?apiKey={apikey}&daysFrom=3&dateFormat=iso")
+    try:
+        with urllib.request.urlopen(url, timeout=30) as r:
+            left = r.headers.get('x-requests-remaining')
+            data = json.load(r)
+        done = [g for g in data if g.get('completed')]
+        print(f"  [{key} scores] {len(done)} completed (credits left: {left})")
+        return done
+    except Exception as e:
+        print(f"  [{key} scores] skipped: {e}")
+        return []
+
+def scores_to_results(state, divs, games):
+    """Map the-odds-api completed games -> {(canonical_home, canonical_away): {ftr,hg,ag}}."""
+    mt = Matcher(state, divs); res = {}
+    for g in games or []:
+        sc = {s.get('name'): s.get('score') for s in (g.get('scores') or [])}
+        hn, an = g.get('home_team'), g.get('away_team')
+        if hn not in sc or an not in sc: continue
+        try:
+            hg = int(float(sc[hn])); ag = int(float(sc[an]))
+        except Exception: continue
+        ftr = 'H' if hg > ag else ('A' if ag > hg else 'D')
+        H, A = mt.find(hn), mt.find(an)
+        res[((H or hn), (A or an))] = {'ftr': ftr, 'hg': str(hg), 'ag': str(ag)}
+    return res
+
+def log_and_grade(out, data, odds_results=None):
     log = load_opt('predictions.json', [])
     seen = {p['key'] for p in log}
     for lg in out:
@@ -220,12 +252,17 @@ def log_and_grade(out, data):
                         'pick': pick, 'ou_pick': ou_pick, 'status': 'pending',
                         'result': None, 'score': None, 'ou_result': None})
             seen.add(key)
+    apply_grades(log, data, odds_results)
+
+def apply_grades(log, data, odds_results=None):
+    """Grade pending predictions. odds_results (fast, from the-odds-api) wins; football-data fills gaps."""
+    odds_results = odds_results or {}
     pend = {p['league'] for p in log if p['status'] == 'pending' and p['league'] in FD_DIVS}
-    results = download_results(pend) if pend else {}
+    fd = download_results(pend) if pend else {}
     newly = 0
     for p in log:
-        if p['status'] != 'pending' or p['league'] not in FD_DIVS: continue
-        r = results.get((p['home'], p['away']))
+        if p['status'] != 'pending': continue
+        r = odds_results.get((p['home'], p['away'])) or fd.get((p['home'], p['away']))
         if not r: continue
         ou_res = None
         try:
@@ -247,7 +284,56 @@ def log_and_grade(out, data):
     data['results_tally'] = {'n': len(graded), 'correct': sum(1 for p in graded if p['status'] == 'correct')}
     print(f"[results] {len(log)} logged, {len(graded)} graded ({newly} newly scored this run)")
 
+def rebuild_upcoming(log):
+    """Reconstruct the upcoming_leagues block from pending predictions (no API fixtures fetch needed)."""
+    by_code = {}
+    for p in log:
+        if p['status'] != 'pending': continue
+        by_code.setdefault(p['league'], []).append(p)
+    out = []
+    for key, code, name, kind, region, divs, mode in LEAGUES:
+        rows = by_code.get(code)
+        if not rows: continue
+        fixtures = []
+        for p in rows:
+            fx = {'date': p['date'], 'iso': p.get('iso',''), 'home': p['home'], 'away': p['away'],
+                  'market': p.get('market'), 'mode': p.get('mode', mode)}
+            if p.get('model') is not None: fx['model'] = p['model']
+            if p.get('ou_model') is not None: fx['ou_model'] = p['ou_model']
+            if p.get('ou_market') is not None: fx['ou_market'] = p['ou_market']
+            fixtures.append(fx)
+        out.append({'code': code, 'name': name, 'mode': mode, 'fixtures': fixtures})
+    return out
+
+def grade_only():
+    """Fast, cheap results-only pass: fetch final scores, grade pending, rebuild the site from the log."""
+    state = load('team_state.json')
+    log = load_opt('predictions.json', [])
+    pend_codes = {p['league'] for p in log if p['status'] == 'pending'}
+    if not pend_codes:
+        print("[grade] nothing pending — done, no changes."); return
+    meta = {code: (key, region, divs) for key, code, name, kind, region, divs, mode in LEAGUES}
+    odds_results = {}
+    for code in sorted(pend_codes):
+        if code not in meta: continue
+        key, region, divs = meta[code]
+        games = fetch_scores(key, region)
+        if games is None:
+            print("THE_ODDS_API_KEY not set — leaving site unchanged."); return
+        odds_results.update(scores_to_results(state, divs, games))
+    data = load('base_data.json')
+    data['upcoming_leagues'] = rebuild_upcoming(log)
+    data['generated'] = datetime.date.today().strftime("%d %b %Y")
+    apply_grades(log, data, odds_results)
+    html = open(os.path.join(HERE, 'index.html')).read()
+    newdata = "const DATA = " + json.dumps(data) + ";\nconst RES"
+    html = re.sub(r"const DATA = .*?;\nconst RES", lambda _m: newdata, html, count=1, flags=re.S)
+    open(os.path.join(HERE, 'index.html'), 'w').write(html)
+    print("[grade] results updated.")
+
 def main():
+    if os.environ.get('MODE', '').strip().lower() == 'grade':
+        return grade_only()
     models = {'eu': load('model_eu.json'), 'basic': load('model_basic.json'), 'ou': load('model_ou.json')}
     state = load('team_state.json')
     out = []
