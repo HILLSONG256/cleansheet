@@ -2,8 +2,15 @@ name: Update CleanSheet predictions
 
 on:
   schedule:
-    - cron: "30 6 * * 1,4,6"
-  workflow_dispatch: {}
+    - cron: "30 6 * * 1,4,6"      # full run: fixtures + predictions + grading
+    - cron: "0 21 * * 0,1,6"      # grade-only: Sat/Sun/Mon 21:00 UTC (evening, after games)
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "full = fetch fixtures + predictions + grade; grade = fast results-only update"
+        type: choice
+        options: [full, grade]
+        default: full
 
 permissions:
   contents: write
@@ -32,6 +39,7 @@ jobs:
       - name: Fetch fixtures + refresh predictions
         env:
           THE_ODDS_API_KEY: ${{ secrets.THE_ODDS_API_KEY }}
+          MODE: ${{ github.event.schedule == '0 21 * * 0,1,6' && 'grade' || github.event.inputs.mode || 'full' }}
         run: python robot.py
       - name: Save predictions log
         run: |
